@@ -1,0 +1,675 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Hey PC — Sleek Voice Assistant</title>
+  <meta name="theme-color" content="#0b1020" />
+  <style>
+    :root{--bg:#070c1a;--bg2:#0d1535;--ink:#ecf2ff;--muted:#a7b4e2;--brand:#6aa8ff;--card:#0f183a;--line:#2a3869}
+    *{box-sizing:border-box}
+    body{margin:0;font-family:ui-sans-serif,system-ui,Segoe UI,Roboto,Arial;color:var(--ink);
+      background:linear-gradient(180deg,var(--bg),var(--bg2));}
+    header{text-align:center;padding:24px 16px}
+    h1{margin:0 0 6px;font-size:clamp(24px,3vw,34px)}
+    header p{margin:0;color:var(--muted);font-size:14px}
+    .container{max-width:940px;margin:20px auto;padding:0 16px}
+    .grid{display:grid;gap:18px;grid-template-columns:1fr}
+    @media(min-width:900px){.grid{grid-template-columns:1fr 1fr}}
+    .card{background:linear-gradient(180deg,rgba(255,255,255,.035),rgba(255,255,255,.015));
+      border:1px solid var(--line);border-radius:16px;padding:16px;box-shadow:0 12px 30px rgba(0,0,0,.3)}
+    .row{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+    .mic{padding:12px 18px;border-radius:12px;background:#1b255b;border:1px solid var(--line);cursor:pointer;color:#fff;font-weight:600}
+    .mic.active{outline:2px solid var(--brand);background:#203273}
+    .tip{font-size:12px;color:var(--muted)}
+    .transcript{min-height:46px;background:#0e173a;border:1px solid #263a6b;border-radius:12px;padding:10px;color:#cfe0ff;margin-top:10px}
+    .log{height:320px;overflow:auto;background:#0b132e;border:1px solid #263a6b;border-radius:12px;padding:10px;margin-top:10px}
+    .log p{margin:.3em 0}
+    .you{color:#8bd5ff}
+    .assistant{color:#b6f0c3}
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Hey PC — Voice Assistant</h1>
+    <p>Say <strong>“Hey PC”</strong> or <strong>“Hey computer”</strong> to wake. Try: <em>time in Karachi</em> · <em>weather in Dubai</em> · <em>set a timer for 10 minutes</em> · <em>prayer times in Riyadh</em>.</p>
+  </header>
+
+  <main class="container">
+    <section class="grid">
+      <article class="card">
+        <div class="row">
+          <button id="micBtn" class="mic" type="button">Start Listening</button>
+          <span class="tip">Examples: “what’s the time”, “open calculator.ink”, “prayer times in Dubai”.</span>
+        </div>
+        <div id="transcript" class="transcript" aria-live="polite"></div>
+      </article>
+      <article class="card">
+        <h3>Status & Responses</h3>
+        <div id="log" class="log" role="log" aria-live="polite"></div>
+      </article>
+    </section>
+  </main>
+
+  <script>
+    /******************** UI helpers ********************/
+    const $log=document.getElementById('log');
+    const $trans=document.getElementById('transcript');
+    function logMsg(t,who='assistant'){const p=document.createElement('p');p.className=who;p.textContent=(who==='you'?'You: ':'PC: ')+t;$log.appendChild(p);$log.scrollTop=$log.scrollHeight}
+    function showTranscript(t){$trans.textContent=t||''}
+
+    /******************** Voice (persist previous choice) ********************/
+    const synth=window.speechSynthesis; let voiceChosen=null;
+    const VOICE_KEY='heyPCVoiceName';
+    function pickVoice(){
+      const voices=synth.getVoices()||[];
+      const saved=localStorage.getItem(VOICE_KEY);
+      if(saved){const v=voices.find(v=>v.name===saved); if(v) return v;}
+      const prefs=[/Google UK English Female/i,/Google US English/i,/Microsoft (Aria|Zira|Jenny)/i,/Samantha/i];
+      for(const p of prefs){const v=voices.find(v=>p.test(v.name)); if(v) return v;}
+      return voices[0]||null;
+    }
+    function applyVoice(v){
+      voiceChosen=v||pickVoice();
+      if(voiceChosen){ try{ localStorage.setItem(VOICE_KEY, voiceChosen.name); }catch{} }
+    }
+    function speak(text){
+      if(!text) return;
+      const u=new SpeechSynthesisUtterance(text);
+      u.voice=voiceChosen||pickVoice();
+      u.rate=1.05; u.pitch=1.0; u.lang=(u.voice&&u.voice.lang)||'en-US';
+      synth.cancel(); synth.speak(u);
+    }
+    applyVoice(pickVoice());
+    if(synth.onvoiceschanged){ synth.onvoiceschanged=()=>{ applyVoice(pickVoice()); }; }
+
+    /******************** Cities (time + weather) ********************/
+    const CITIES={
+      'riyadh':{lat:24.7136,lon:46.6753,tz:'Asia/Riyadh'},
+      'dubai':{lat:25.276987,lon:55.296249,tz:'Asia/Dubai'},
+      'karachi':{lat:24.8607,lon:67.0011,tz:'Asia/Karachi'},
+      'doha':{lat:25.2854,lon:51.5310,tz:'Asia/Qatar'},
+      'london':{lat:51.5072,lon:-0.1276,tz:'Europe/London'},
+      'paris':{lat:48.8566,lon:2.3522,tz:'Europe/Paris'},
+      'new york':{lat:40.7128,lon:-74.0060,tz:'America/New_York'}
+    };
+    function findCityKey(s){const t=(s||'').toLowerCase();return Object.keys(CITIES).find(k=>t.includes(k));}
+    function cityTime(key){
+      const c=CITIES[key]; if(!c) return null;
+      return new Intl.DateTimeFormat([], {hour:'numeric',minute:'2-digit',hour12:true,timeZone:c.tz}).format(new Date());
+    }
+
+    /******************** Weather ********************/
+    function wmoToText(code){
+      const m={0:'clear sky',1:'mainly clear',2:'partly cloudy',3:'overcast',45:'foggy',48:'rime fog',
+        51:'light drizzle',53:'moderate drizzle',55:'dense drizzle',61:'light rain',63:'moderate rain',65:'heavy rain',
+        71:'light snow',73:'moderate snow',75:'heavy snow',80:'rain showers',81:'heavy rain showers',82:'violent rain showers',
+        95:'thunderstorm',96:'thunderstorm with hail',99:'severe thunderstorm with hail'};
+      return m[code]||'unknown conditions';
+    }
+    async function getWeather(cityKey){
+      const c=CITIES[cityKey]; if(!c) throw new Error('City not supported');
+      const url=`https://api.open-meteo.com/v1/forecast?latitude=${c.lat}&longitude=${c.lon}&current=temperature_2m,apparent_temperature,weather_code,wind_speed_10m&timezone=${encodeURIComponent(c.tz)}`;
+      const res=await fetch(url); if(!res.ok) throw new Error('weather fetch failed');
+      const data=await res.json(); const cur=data.current;
+      const name=cityKey.replace(/\b\w/g,m=>m.toUpperCase());
+      return `${name}: ${wmoToText(cur.weather_code)}, ${Math.round(cur.temperature_2m)}°C, feels ${Math.round(cur.apparent_temperature)}°C, wind ${Math.round(cur.wind_speed_10m)} km/h`;
+    }
+
+    /******************** Normalize & mishears ********************/
+    function normalize(raw){
+      let s=(raw||'').toLowerCase()
+        .replace(/[\u2018\u2019]/g,"'")
+        .replace(/[^a-z0-9:\s]/g,' ')
+        .replace(/\s+/g,' ')
+        .trim();
+      s=s.replace(/\batm\b/g,'at')
+         .replace(/\bp m\b/g,'pm').replace(/\ba m\b/g,'am')
+         .replace(/\b([0-9])\s*:\s*([0-9]{1,2})\b/g,'$1:$2');
+      s=s.replace(/\b(abc|apc|a p c|hey p|hey oc|hey bc|hey b c|hey pc tv|hey bc|hp c)\b/g,'hey pc');
+      return s;
+    }
+    function isWake(text){
+      const t=normalize(text);
+      return /\bhey\s*(pc|computer)\b/.test(t) || /^\s*(pc|computer)\b/.test(t);
+    }
+
+    /******************** Timers ********************/
+    let timerId=null, tickId=null, timerEnd=null;
+    function formatMs(ms){
+      if(ms<=0) return '0 seconds';
+      const s=Math.floor(ms/1000),h=Math.floor(s/3600),m=Math.floor((s%3600)/60),ss=s%60;
+      const out=[]; if(h) out.push(h+(h>1?' hours':' hour'));
+      if(m) out.push(m+(m>1?' minutes':' minute'));
+      if(ss&&!h) out.push(ss+(ss>1?' seconds':' second'));
+      return out.join(' ');
+    }
+    function startTimer(ms){
+      cancelTimer(); timerEnd=Date.now()+ms;
+      timerId=setTimeout(()=>{ cancelTimer(); speak('Timer done.'); logMsg('⏰ Timer finished'); }, ms);
+      tickId=setInterval(()=>{ if(Date.now()>=timerEnd){ clearInterval(tickId); tickId=null; } }, 500);
+      speak('Timer set for '+formatMs(ms)); logMsg('Timer set: '+formatMs(ms));
+    }
+    function cancelTimer(){ if(timerId){ clearTimeout(timerId); timerId=null; } if(tickId){ clearInterval(tickId); tickId=null; } timerEnd=null; }
+    function timeLeft(){ if(!timerEnd) return null; const ms=timerEnd-Date.now(); return ms>0?ms:0; }
+    function parseDuration(str){
+      const s=normalize(str); let total=0, matched=false;
+      const rx=/(\d+)\s*(hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b/g; let m;
+      while((m=rx.exec(s))){matched=true; const n=+m[1], u=m[2]; if(/^h/.test(u)) total+=n*3600; else if(/^m(?!s)/.test(u)) total+=n*60; else total+=n;}
+      if(!matched){ const n=Number((s.match(/\d+/)||[])[0]); if(!isNaN(n)) total+=n*60; }
+      return total*1000;
+    }
+    function clockToFutureMs(hh,mm,ampm){
+      let h=+hh, m=+(mm||'0'); if(ampm){ if(ampm==='pm'&&h<12) h+=12; if(ampm==='am'&&h===12) h=0; }
+      if(h>23||m>59) return null;
+      const now=new Date(), target=new Date(now);
+      target.setHours(h,m,0,0); if(target<=now) target.setDate(target.getDate()+1);
+      return target-now;
+    }
+    function parseAbsoluteTime(str){
+      const s=normalize(str).replace(/\bfor\b/g,'at');
+      const m=s.match(/\bat\s*([0-2]?\d)(?::\s*([0-5]?\d))?\s*(am|pm)?\b/) ||
+              s.match(/\b([0-2]?\d)(?::\s*([0-5]?\d))\s*(am|pm)?\b/);
+      return m ? clockToFutureMs(m[1],m[2],m[3]) : null;
+    }
+
+    /******************** Quick web answers + search ********************/
+    async function quickAnswer(q){
+      const plain=q.replace(/\?+$/,'').trim();
+      try{
+        const title=encodeURIComponent(plain.replace(/^what is |^who is |^what are /i,''));
+        const res=await fetch(`https://en.wikipedia.org/api/rest_v1/page/summary/${title}`);
+        if(res.ok){const data=await res.json(); if(data && data.extract){return data.extract.length>360?data.extract.slice(0,357)+'…':data.extract;}}
+      }catch{}
+      return null;
+    }
+    function openSearch(q){
+      const url='https://www.google.com/search?q='+encodeURIComponent(q);
+      window.open(url,'_blank','noopener');
+      speak('Redirecting you to a Google page for '+q);
+      logMsg('Redirecting to Google: '+q);
+    }
+
+    /******************** Prayer times ********************/
+    // Country → default major city. Methods mostly set to 4 (Umm Al-Qura) as a common default.
+    const PRAYER_DEFAULTS = {
+      // Gulf + KSA
+      'saudi arabia': {city:'Riyadh', country:'Saudi Arabia', method:4},
+      'saudi':        {city:'Riyadh', country:'Saudi Arabia', method:4},
+      'ksa':          {city:'Riyadh', country:'Saudi Arabia', method:4},
+      'riyadh':       {city:'Riyadh', country:'Saudi Arabia', method:4},
+      'makkah':       {city:'Makkah', country:'Saudi Arabia', method:4},
+      'madinah':      {city:'Madinah', country:'Saudi Arabia', method:4},
+      'uae':          {city:'Dubai', country:'United Arab Emirates', method:4},
+      'dubai':        {city:'Dubai', country:'United Arab Emirates', method:4},
+      'abu dhabi':    {city:'Abu Dhabi', country:'United Arab Emirates', method:4},
+      'qatar':        {city:'Doha', country:'Qatar', method:4},
+      'doha':         {city:'Doha', country:'Qatar', method:4},
+      'bahrain':      {city:'Manama', country:'Bahrain', method:4},
+      'manama':       {city:'Manama', country:'Bahrain', method:4},
+      'kuwait':       {city:'Kuwait City', country:'Kuwait', method:4},
+      'oman':         {city:'Muscat', country:'Oman', method:4},
+      'muscat':       {city:'Muscat', country:'Oman', method:4},
+      'yemen':        {city:'Sanaa', country:'Yemen', method:4},
+
+      // Middle East / North Africa
+      'egypt':        {city:'Cairo', country:'Egypt', method:5},
+      'cairo':        {city:'Cairo', country:'Egypt', method:5},
+      'jordan':       {city:'Amman', country:'Jordan', method:4},
+      'amman':        {city:'Amman', country:'Jordan', method:4},
+      'lebanon':      {city:'Beirut', country:'Lebanon', method:5},
+      'beirut':       {city:'Beirut', country:'Lebanon', method:5},
+      'syria':        {city:'Damascus', country:'Syrian Arab Republic', method:5},
+      'damascus':     {city:'Damascus', country:'Syrian Arab Republic', method:5},
+      'iraq':         {city:'Baghdad', country:'Iraq', method:5},
+      'baghdad':      {city:'Baghdad', country:'Iraq', method:5},
+      'iran':         {city:'Tehran', country:'Iran', method:7},
+      'tehran':       {city:'Tehran', country:'Iran', method:7},
+      'palestine':    {city:'Gaza', country:'Palestine', method:5},
+      'gaza':         {city:'Gaza', country:'Palestine', method:5},
+      'libya':        {city:'Tripoli', country:'Libya', method:5},
+      'tripoli':      {city:'Tripoli', country:'Libya', method:5},
+      'morocco':      {city:'Rabat', country:'Morocco', method:5},
+      'rabat':        {city:'Rabat', country:'Morocco', method:5},
+      'algeria':      {city:'Algiers', country:'Algeria', method:5},
+      'algiers':      {city:'Algiers', country:'Algeria', method:5},
+      'tunisia':      {city:'Tunis', country:'Tunisia', method:5},
+      'tunis':        {city:'Tunis', country:'Tunisia', method:5},
+      'sudan':        {city:'Khartoum', country:'Sudan', method:5},
+      'khartoum':     {city:'Khartoum', country:'Sudan', method:5},
+      'somalia':      {city:'Mogadishu', country:'Somalia', method:5},
+      'mogadishu':    {city:'Mogadishu', country:'Somalia', method:5},
+
+      // South & Southeast Asia
+      'pakistan':     {city:'Karachi', country:'Pakistan', method:1},
+      'karachi':      {city:'Karachi', country:'Pakistan', method:1},
+      'lahore':       {city:'Lahore', country:'Pakistan', method:1},
+      'islamabad':    {city:'Islamabad', country:'Pakistan', method:1},
+      'bangladesh':   {city:'Dhaka', country:'Bangladesh', method:1},
+      'dhaka':        {city:'Dhaka', country:'Bangladesh', method:1},
+      'indonesia':    {city:'Jakarta', country:'Indonesia', method:11},
+      'jakarta':      {city:'Jakarta', country:'Indonesia', method:11},
+      'malaysia':     {city:'Kuala Lumpur', country:'Malaysia', method:3},
+      'kuala lumpur': {city:'Kuala Lumpur', country:'Malaysia', method:3},
+      'brunei':       {city:'Bandar Seri Begawan', country:'Brunei', method:3},
+      'maldives':     {city:'Male', country:'Maldives', method:3},
+      'afghanistan':  {city:'Kabul', country:'Afghanistan', method:1},
+      'kabul':        {city:'Kabul', country:'Afghanistan', method:1},
+
+      // Turkey + Central Asia
+      'turkey':       {city:'Istanbul', country:'Turkey', method:13},
+      'istanbul':     {city:'Istanbul', country:'Turkey', method:13},
+      'azerbaijan':   {city:'Baku', country:'Azerbaijan', method:5},
+      'baku':         {city:'Baku', country:'Azerbaijan', method:5},
+      'kazakhstan':   {city:'Astana', country:'Kazakhstan', method:5},
+      'astana':       {city:'Astana', country:'Kazakhstan', method:5},
+      'uzbekistan':   {city:'Tashkent', country:'Uzbekistan', method:5},
+      'tashkent':     {city:'Tashkent', country:'Uzbekistan', method:5},
+      'kyrgyzstan':   {city:'Bishkek', country:'Kyrgyzstan', method:5},
+      'bishkek':      {city:'Bishkek', country:'Kyrgyzstan', method:5},
+      'tajikistan':   {city:'Dushanbe', country:'Tajikistan', method:5},
+      'dushanbe':     {city:'Dushanbe', country:'Tajikistan', method:5},
+      'turkmenistan': {city:'Ashgabat', country:'Turkmenistan', method:5},
+      'ashgabat':     {city:'Ashgabat', country:'Turkmenistan', method:5},
+
+      // Europe (Muslim-majority or significant)
+      'albania':      {city:'Tirana', country:'Albania', method:5},
+      'tirana':       {city:'Tirana', country:'Albania', method:5},
+      'bosnia':       {city:'Sarajevo', country:'Bosnia and Herzegovina', method:5},
+      'sarajevo':     {city:'Sarajevo', country:'Bosnia and Herzegovina', method:5},
+      'kosovo':       {city:'Pristina', country:'Kosovo', method:5},
+      'pristina':     {city:'Pristina', country:'Kosovo', method:5},
+
+      // West & North Africa (more)
+      'mali':         {city:'Bamako', country:'Mali', method:5},
+      'bamako':       {city:'Bamako', country:'Mali', method:5},
+      'mauritania':   {city:'Nouakchott', country:'Mauritania', method:5},
+      'nouakchott':   {city:'Nouakchott', country:'Mauritania', method:5},
+      'niger':        {city:'Niamey', country:'Niger', method:5},
+      'niamey':       {city:'Niamey', country:'Niger', method:5},
+      'senegal':      {city:'Dakar', country:'Senegal', method:5},
+      'dakar':        {city:'Dakar', country:'Senegal', method:5},
+      'gambia':       {city:'Banjul', country:'Gambia', method:5},
+      'banjul':       {city:'Banjul', country:'Gambia', method:5},
+      'sierra leone': {city:'Freetown', country:'Sierra Leone', method:5},
+      'freetown':     {city:'Freetown', country:'Sierra Leone', method:5},
+      'nigeria':      {city:'Abuja', country:'Nigeria', method:5},
+      'abuja':        {city:'Abuja', country:'Nigeria', method:5},
+      'moroni':       {city:'Moroni', country:'Comoros', method:5},
+      'djibouti':     {city:'Djibouti', country:'Djibouti', method:5}
+    };
+
+    function lookupPrayerPlace(query){
+      const t=(query||'').toLowerCase().trim();
+      for(const k of Object.keys(PRAYER_DEFAULTS)){
+        if(t.includes(k)) return PRAYER_DEFAULTS[k];
+      }
+      // If user says a city name not listed but includes a country in two words like "Istanbul Turkey"
+      // try last word as country key:
+      const parts=t.split(/\s+/);
+      if(parts.length>=2){
+        const last=parts[parts.length-1];
+        if(PRAYER_DEFAULTS[last]) return PRAYER_DEFAULTS[last];
+      }
+      // default
+      return PRAYER_DEFAULTS['riyadh'];
+    }
+
+    function to12h(hhmm){
+      // converts "HH:MM" → "h:MM AM/PM"
+      const m = (hhmm||'').match(/^(\d{1,2}):(\d{2})/);
+      if(!m) return hhmm;
+      let h = parseInt(m[1],10), min=m[2];
+      const ampm = h>=12?'PM':'AM';
+      h = h%12; if(h===0) h=12;
+      return `${h}:${min} ${ampm}`;
+    }
+
+    async function getPrayerTimes(placeText){
+      const place=lookupPrayerPlace(placeText||'');
+      const url=`https://api.aladhan.com/v1/timingsByCity?city=${encodeURIComponent(place.city)}&country=${encodeURIComponent(place.country)}&method=${place.method}`;
+      const res=await fetch(url);
+      if(!res.ok) throw new Error('prayer fetch failed');
+      const data=await res.json();
+      const t=data?.data?.timings||{};
+      const nice=`Prayer times in ${place.city}: Fajr ${to12h(t.Fajr)}, Dhuhr ${to12h(t.Dhuhr)}, Asr ${to12h(t.Asr)}, Maghrib ${to12h(t.Maghrib)}, Isha ${to12h(t.Isha)}`;
+      return nice;
+    }
+    function normalizePrayerName(name){
+      const n=(name||'').toLowerCase().trim();
+      if(/^(fajr)$/.test(n)) return 'Fajr';
+      if(/^(dhuhr|zuhr|zuhur)$/.test(n)) return 'Dhuhr';
+      if(/^(asr)$/.test(n)) return 'Asr';
+      if(/^(maghrib|magrib|maghribah)$/.test(n)) return 'Maghrib';
+      if(/^(isha|ishaa)$/.test(n)) return 'Isha';
+      if(/^(sunrise)$/.test(n)) return 'Sunrise';
+      return null;
+    }
+    async function getPrayerSingle(prayerName, placeText){
+      const apiName=normalizePrayerName(prayerName);
+      if(!apiName) throw new Error('unknown prayer');
+      const place=lookupPrayerPlace(placeText||'');
+      const url=`https://api.aladhan.com/v1/timingsByCity?city=${encodeURIComponent(place.city)}&country=${encodeURIComponent(place.country)}&method=${place.method}`;
+      const res=await fetch(url);
+      if(!res.ok) throw new Error('prayer fetch failed');
+      const data=await res.json();
+      const t=data?.data?.timings||{};
+      const time=t[apiName];
+      if(!time) throw new Error('no timing');
+      return `${apiName} time in ${place.city} is ${to12h(time)}`;
+    }
+
+    /******************** Parser ********************/
+    let awake=false;
+    function parseCommand(text){
+      const raw=(text||'');
+      const rawLower=raw.toLowerCase();
+      const t=normalize(raw);
+
+      if(isWake(t)) return {ok:true,intent:'wake'};
+      if(/\b(pc|computer)\s+hibernate\b/.test(t)) return {ok:true,intent:'sleep'};
+      if(/\b(pc|computer)\s+stop\s+listening\b/.test(t)) return {ok:true,intent:'mic-off'};
+      if(/\b(cancel|stop|clear)\s+(all\s+)?timers?\b/.test(t)) return {ok:true,intent:'cancel-timer'};
+      if(!awake) return {ok:false};
+
+      // Local time (12h)
+      if(/\b(what'?s|whats|what is|tell me)\s+(the\s+)?time(\s+now|\s+please)?\b/.test(t) || /\bwhat\s+time\s+is\s+it\b/.test(t) || /\bcurrent\s+time\b/.test(t) || /^time$/.test(t)){
+        return {ok:true,intent:'time-local'};
+      }
+
+      const tc=t.match(/\b(what'?s|what is)?\s*(the\s+)?time\s+in\s+([a-z\s]+)$/) || t.match(/\b(time|current time)\s+in\s+([a-z\s]+)$/);
+      if(tc){ const key=findCityKey(tc[3]||tc[2]||''); if(key) return {ok:true,intent:'time-city',city:key}; }
+
+      // Weather
+      const w=t.match(/\bweather\s+in\s+([a-z\s]+)$/) || t.match(/^(what'?s|what is)\s+the\s+weather\s+in\s+([a-z\s]+)$/);
+      if(w){ const key=findCityKey(w[1]||w[2]||''); return key?{ok:true,intent:'weather',city:key}:{ok:true,intent:'weather-unknown',asked:w[1]||w[2]}; }
+
+      // Timers
+      if(/\b(set\s+(a\s+)?)?timer\b/.test(t) && (/\bat\s*\d/.test(t) || /\b\d+\s*:\s*\d+/.test(t))){
+        const msAbs=parseAbsoluteTime(t); if(msAbs&&msAbs>0) return {ok:true,intent:'set-timer-abs',ms:msAbs};
+      }
+      const rel=t.match(/\bset\s+(a\s+)?timer\s+for\s+(.+)$/) || t.match(/^\btimer\s+(.+)$/);
+      if(rel){ const ms=parseDuration(rel[2]||rel[1]||''); if(ms>0) return {ok:true,intent:'set-timer',ms}; else return {ok:true,intent:'bad-duration'}; }
+      if(/\b(how\s+much\s+time\s+left|time\s+left|remaining\s+time)\b/.test(t)) return {ok:true,intent:'time-left'};
+
+      // OPEN WEBSITE — robust to "dot" or spaces (e.g., "calculator dot ink", "calculator . ink")
+      const openPhrase = rawLower.match(/\b(?:open|go to|visit)\s+(.+)/);
+      if(openPhrase){
+        const candidate = toDomainCandidate(openPhrase[1]);
+        if(candidate) return {ok:true,intent:'open-site', url: candidate};
+      }
+
+      // Single prayer queries (“when is maghrib/isha …”)
+      const singlePrayer = rawLower.match(/\b(?:when\s+is|what\s+time\s+is)\s+(fajr|dhuhr|zuhr|asr|maghrib|magrib|isha)(?:\s+(?:in|at|for)\s+([^?]+))?/);
+      if(singlePrayer){
+        return {ok:true,intent:'prayer-single', prayer: singlePrayer[1], place: (singlePrayer[2]||'').trim()};
+      }
+
+      // All prayer times
+      const pray = rawLower.match(/\b(?:prayer|namaz)\s+times?(?:\s+(?:in|for)\s+(.+))?/);
+      if(pray){ return {ok:true,intent:'prayer-times', place: (pray[1]||'').trim()}; }
+
+      // Search / QA
+      const sm=t.match(/\b(search the web for|google|search for|look up)\s+(.+)/); if(sm) return {ok:true,intent:'search',query:sm[2]};
+      const qa=t.match(/\b(what is|what are|who is|define)\s+(.+)/); if(qa) return {ok:true,intent:'qa',query:(qa[1]+' '+qa[2])};
+
+      if(/\b(thanks|thank you|great|awesome|amazing|nice|perfect|cool|good job)\b/.test(t)) return {ok:true,intent:'gratitude'};
+      if(/\b(hi|hello|hey|salaam|assalam)\b/.test(t)) return {ok:true,intent:'greet'};
+      if(/\b(bye|goodbye|see you)\b/.test(t)) return {ok:true,intent:'bye'};
+
+      return {ok:true,intent:'unknown',text:t};
+    }
+
+    // Turn phrases like "calculator dot ink" / "calculator . ink" / "calculator ink" → "calculator.ink"
+    function toDomainCandidate(str){
+      let s=(str||'').trim().toLowerCase();
+      // keep only first chunk (till pause/filler)
+      s=s.replace(/^(the\s+)?website\s+/,'');
+      // normalize " dot "
+      s=s.replace(/\s+dot\s+/g,'.');
+      // remove spaces around dots
+      s=s.replace(/\s*\.\s*/g,'.');
+      // remove spaces inside domain-like chunks
+      s=s.replace(/\s+/g,'');
+      // If still no dot, try to infer TLD
+      if(!s.includes('.')){
+        const tlds=['com','net','org','io','co','ai','app','dev','ink','pk','sa','ae','qa','bh','om','eg','tr','id','my','bd','kw','jo','dz','ma','tn','ly','sd','sy','ye','iq','ir','ps','af','az','kz','kg','uz','tm','tj','bn','mv','ng','sn','ml','mr','ne','so','ba','al','xk'];
+        const m=s.match(new RegExp(`^(.*?)(`+tlds.join('|')+`)\\b`));
+        if(m){ s = m[1].replace(/\.$/,'') + '.' + m[2]; }
+      }
+      // simple sanity
+      if(/^[a-z0-9.-]+\.[a-z]{2,}$/.test(s)) return s;
+      return '';
+    }
+
+    /******************** Handler ********************/
+    async function handleParsed(cmd){
+      if(!cmd.ok) return;
+      switch(cmd.intent){
+        case 'wake': 
+          awake=true; speak("I'm here. What can I do?"); logMsg('Assistant awake'); 
+          break;
+        case 'sleep': 
+          awake=false; speak('Sleeping. Say Hey PC to wake me.'); logMsg('Assistant sleeping (mic still on).'); 
+          break;
+        case 'mic-off': 
+          awake=false; stopListening(); speak('Microphone off.'); logMsg('Mic stopped. Click Start Listening to enable again.'); 
+          break;
+
+        case 'time-local': { 
+          const t=new Date().toLocaleTimeString([], {hour:'numeric',minute:'2-digit',hour12:true}); 
+          speak('The time is '+t); logMsg('The time is '+t); 
+        } break;
+        case 'time-city': { 
+          const t=cityTime(cmd.city); 
+          if(t){ const name=cmd.city.replace(/\b\w/g,m=>m.toUpperCase()); speak(`Time in ${name} is ${t}`); logMsg(`Time in ${name}: ${t}`);} 
+          else { speak('Sorry, that city is not supported yet.'); logMsg('Unknown city for time.'); } 
+        } break;
+
+        case 'weather': 
+          try{ const w=await getWeather(cmd.city); speak(w); logMsg(w);} 
+          catch(e){ speak('Sorry, weather is unavailable.'); logMsg('Weather error: '+e.message);} 
+          break;
+        case 'weather-unknown': 
+          speak('I did not catch that city. Try Riyadh, Dubai, Karachi, Doha, London, Paris, New York.'); 
+          logMsg('Unknown city'); 
+          break;
+
+        case 'set-timer': case 'set-timer-abs': 
+          startTimer(cmd.ms); 
+          break;
+        case 'cancel-timer': 
+          cancelTimer(); speak('Timer cancelled.'); logMsg('Timer cancelled'); 
+          break;
+        case 'time-left': { 
+          const left=timeLeft(); 
+          if(left==null){ speak('No active timer.'); logMsg('No active timer'); } 
+          else { speak('Time left: '+formatMs(left)); logMsg('Time left: '+formatMs(left)); } 
+        } break;
+
+        case 'qa': { 
+          const ans=await quickAnswer(cmd.query); 
+          if(ans){ speak(ans); logMsg(ans);} 
+          else { openSearch(cmd.query); } 
+        } break;
+        case 'search': 
+          openSearch(cmd.query); 
+          break;
+
+        case 'open-site': {
+          let href=cmd.url.trim();
+          if(!href) { speak('Sorry, I could not understand the website.'); break; }
+          if(!/^https?:\/\//.test(href)) href='https://'+href;
+          window.open(href,'_blank','noopener');
+          speak('Opening '+cmd.url);
+          logMsg('Opening '+href);
+        } break;
+
+        case 'prayer-single': {
+          try{
+            const msg=await getPrayerSingle(cmd.prayer, cmd.place||'');
+            speak(msg); logMsg(msg);
+          }catch(e){
+            speak('Sorry, I could not fetch that prayer time right now.');
+            logMsg('Prayer single error: '+e.message);
+          }
+        } break;
+
+        case 'prayer-times': {
+          try{
+            const msg=await getPrayerTimes(cmd.place||'');
+            speak(msg); logMsg(msg);
+          }catch(e){
+            speak('Sorry, prayer times are unavailable right now.');
+            logMsg('Prayer error: '+e.message);
+          }
+        } break;
+
+        case 'gratitude': 
+          speak('Thank you!'); logMsg('Thanks received'); 
+          break;
+        case 'greet': 
+          speak('Hello!'); logMsg('Hello'); 
+          break;
+        case 'bye': 
+          speak('Goodbye!'); logMsg('Goodbye'); 
+          break;
+
+        case 'unknown':
+          if (cmd.text && cmd.text.trim()) {
+            speak('Redirecting you to a Google page for that.');
+            openSearch(cmd.text);
+          } else {
+            speak("Sorry, I didn't catch that.");
+            logMsg('Unrecognized command');
+          }
+          break;
+
+        default:
+          speak("I'm not sure about that. I can search the web for you.");
+          if (cmd.text) openSearch(cmd.text);
+      }
+    }
+
+    /******************** Speech Recognition (auto-restart + keep-alive) ********************/
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    let recognition = null;
+    let listening = false;
+    let keepAliveTimer = null;
+    let screenWakeLock = null;
+    let lastHeardAt = 0;
+
+    const $micBtn = document.getElementById('micBtn');
+
+    async function holdWakeLock(){
+      try{
+        if('wakeLock' in navigator){
+          screenWakeLock = await navigator.wakeLock.request('screen');
+          screenWakeLock.addEventListener('release', () => {
+            logMsg('Screen wake lock released.');
+          });
+          logMsg('Screen wake lock acquired.');
+        }
+      }catch(e){
+        logMsg('Wake lock not available: '+e.message);
+      }
+    }
+    async function releaseWakeLock(){
+      try{ if(screenWakeLock){ await screenWakeLock.release(); screenWakeLock=null; } }catch{}
+    }
+    document.addEventListener('visibilitychange', async ()=>{
+      if(document.visibilityState==='visible' && listening){ await holdWakeLock(); }
+    });
+
+    function ensureRecognition(){
+      if(!SR){ logMsg('Your browser does not support Speech Recognition.', 'assistant'); return null; }
+      if(recognition) return recognition;
+      recognition = new SR();
+      recognition.continuous = true;
+      recognition.interimResults = true;
+      recognition.maxAlternatives = 1;
+      recognition.lang = 'en-US';
+
+      recognition.onstart = ()=>{ logMsg('Listening…'); lastHeardAt = Date.now(); };
+      recognition.onsoundstart = ()=>{ lastHeardAt = Date.now(); };
+      recognition.onresult = (e)=>{
+        lastHeardAt = Date.now();
+        let interim='';
+        for(let i=e.resultIndex; i<e.results.length; i++){
+          const res=e.results[i];
+          const txt=res[0].transcript.trim();
+        if(res.isFinal){
+            showTranscript('');
+            logMsg(txt,'you');
+            handleParsed(parseCommand(txt));
+          }else{
+            interim += txt+' ';
+          }
+        }
+        if(interim) showTranscript(interim.trim());
+      };
+      recognition.onnomatch = ()=>{ if(listening) restartRecognitionSoon(); };
+      recognition.onerror = (ev)=>{
+        const t=ev && ev.error || 'error';
+        logMsg('Speech error: '+t);
+        if(listening && ['no-speech','audio-capture','network','aborted','not-allowed','service-not-allowed'].includes(t)){
+          restartRecognitionSoon();
+        }
+      };
+      recognition.onend = ()=>{
+        if(listening){ restartRecognitionSoon(); }
+        else { logMsg('Mic idle.'); }
+      };
+      return recognition;
+    }
+
+    function restartRecognitionSoon(){
+      try{ recognition && recognition.abort && recognition.abort(); }catch{}
+      setTimeout(()=>{ if(listening){ try{ recognition && recognition.start(); }catch(e){} } }, 200);
+    }
+
+    function startKeepAlive(){
+      stopKeepAlive();
+      keepAliveTimer = setInterval(()=>{
+        const silentFor = Date.now() - lastHeardAt;
+        if(listening && recognition && silentFor > 50000){
+          logMsg('Refreshing mic session to keep it alive…');
+          restartRecognitionSoon();
+          lastHeardAt = Date.now();
+        }
+      }, 15000);
+    }
+    function stopKeepAlive(){
+      if(keepAliveTimer){ clearInterval(keepAliveTimer); keepAliveTimer=null; }
+    }
+
+    async function startListening(){
+      if(listening) return;
+      const r = ensureRecognition();
+      if(!r) return;
+      listening = true;
+      $micBtn.classList.add('active');
+      $micBtn.textContent='Stop Listening';
+      await holdWakeLock();
+      startKeepAlive();
+      try{ r.start(); }catch(e){}
+    }
+    async function stopListening(){
+      listening = false;
+      $micBtn.classList.remove('active');
+      $micBtn.textContent='Start Listening';
+      stopKeepAlive();
+      await releaseWakeLock();
+      try{ recognition && recognition.stop && recognition.stop(); }catch{}
+      showTranscript('');
+      logMsg('Listening stopped.');
+    }
+    document.getElementById('micBtn').addEventListener('click', ()=>{
+      if(listening) stopListening(); else startListening();
+    });
+
+    /******************** Glue ********************/
+    logMsg('Click Start Listening, then say “Hey PC”. Try: “what’s the time”, “open calculator.ink”, “when is maghrib in Riyadh”.', 'assistant');
+  </script>
+</body>
+</html>
