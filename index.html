@@ -203,7 +203,6 @@
     }
 
     /******************** Prayer times ********************/
-    // Country → default major city. Methods chosen per region (Umm Al-Qura etc.)
     const PRAYER_DEFAULTS = {
       // Gulf + KSA
       'saudi arabia': {city:'Riyadh', country:'Saudi Arabia', method:4},
@@ -376,14 +375,24 @@
       if(/\b(cancel|stop|clear)\s+(all\s+)?timers?\b/.test(t)) return {ok:true,intent:'cancel-timer'};
       if(!awake) return {ok:false};
 
-      // Local time (12h)
-      if(/\b(what'?s|whats|what is|tell me)\s+(the\s+)?time(\s+now|\s+please)?\b/.test(t) || /\bwhat\s+time\s+is\s+it\b/.test(t) || /\bcurrent\s+time\b/.test(t) || /^time$/.test(t)){
-        return {ok:true,intent:'time-local'};
+      // --- Time in a city (match FIRST) ---
+      const tc =
+        t.match(/\b(what'?s|what is)?\s*(the\s+)?time\s+in\s+([a-z\s]+)$/) ||
+        t.match(/\b(time|current time)\s+in\s+([a-z\s]+)$/);
+      if (tc) {
+        const key = findCityKey(tc[3] || tc[2] || '');
+        if (key) return { ok: true, intent: 'time-city', city: key };
       }
 
-      // Time in city
-      const tc=t.match(/\b(what'?s|what is)?\s*(the\s+)?time\s+in\s+([a-z\s]+)$/) || t.match(/\b(time|current time)\s+in\s+([a-z\s]+)$/);
-      if(tc){ const key=findCityKey(tc[3]||tc[2]||''); if(key) return {ok:true,intent:'time-city',city:key}; }
+      // --- Local time (12h), guarded so it won't catch "time in ..."
+      if (
+        /\b(what'?s|whats|what is|tell me)\s+(the\s+)?time(?!\s+in\b)(\s+now|\s+please)?\b/.test(t) ||
+        /\bwhat\s+time\s+is\s+it\b/.test(t) ||
+        /\bcurrent\s+time\b/.test(t) ||
+        /^time$/.test(t)
+      ) {
+        return {ok:true,intent:'time-local'};
+      }
 
       // Weather
       const w=t.match(/\bweather\s+in\s+([a-z\s]+)$/) || t.match(/^(what'?s|what is)\s+the\s+weather\s+in\s+([a-z\s]+)$/);
@@ -397,14 +406,14 @@
       if(rel){ const ms=parseDuration(rel[2]||rel[1]||''); if(ms>0) return {ok:true,intent:'set-timer',ms}; else return {ok:true,intent:'bad-duration'}; }
       if(/\b(how\s+much\s+time\s+left|time\s+left|remaining\s+time)\b/.test(t)) return {ok:true,intent:'time-left'};
 
-      // OPEN WEBSITE — robust to "dot" or spaces (e.g., "calculator dot ink", "calculator . ink")
+      // OPEN WEBSITE — robust to "dot" or spaces
       const openPhrase = rawLower.match(/\b(?:open|go to|visit)\s+(.+)/);
       if(openPhrase){
         const candidate = toDomainCandidate(openPhrase[1]);
         if(candidate) return {ok:true,intent:'open-site', url: candidate};
       }
 
-      // Single prayer queries (“when is maghrib/isha …”)
+      // Single prayer queries
       const singlePrayer = rawLower.match(/\b(?:when\s+is|what\s+time\s+is)\s+(fajr|dhuhr|zuhr|asr|maghrib|magrib|isha)(?:\s+(?:in|at|for)\s+([^?]+))?/);
       if(singlePrayer){
         return {ok:true,intent:'prayer-single', prayer: singlePrayer[1], place: (singlePrayer[2]||'').trim()};
