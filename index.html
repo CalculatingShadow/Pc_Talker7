@@ -32,7 +32,7 @@
 <body>
   <header>
     <h1>Hey PC — Voice Assistant</h1>
-    <p>Say <strong>“Hey PC”</strong> or <strong>“Hey computer”</strong> to wake. Try: <em>time in Karachi</em> · <em>weather in Dubai</em> · <em>set a timer for 10 minutes</em> · <em>prayer times in Riyadh</em>.</p>
+    <p>Say <strong>“Hey PC”</strong> or <strong>“Hey computer”</strong> to wake. Try: <em>what’s the time</em> · <em>open calculator.ink</em> · <em>prayer times in Riyadh</em>.</p>
   </header>
 
   <main class="container">
@@ -40,7 +40,7 @@
       <article class="card">
         <div class="row">
           <button id="micBtn" class="mic" type="button">Start Listening</button>
-          <span class="tip">Examples: “what’s the time”, “open calculator.ink”, “prayer times in Dubai”.</span>
+          <span class="tip">Examples: “what’s the time”, “open calculator dot ink”, “when is isha in Dubai”.</span>
         </div>
         <div id="transcript" class="transcript" aria-live="polite"></div>
       </article>
@@ -97,6 +97,18 @@
     function cityTime(key){
       const c=CITIES[key]; if(!c) return null;
       return new Intl.DateTimeFormat([], {hour:'numeric',minute:'2-digit',hour12:true,timeZone:c.tz}).format(new Date());
+    }
+    // Network-accurate time for a city
+    async function getCityTimeNetwork(cityKey){
+      const c=CITIES[cityKey]; if(!c) throw new Error('City not supported');
+      const res=await fetch(`https://worldtimeapi.org/api/timezone/${encodeURIComponent(c.tz)}`);
+      if(!res.ok) throw new Error('time fetch failed');
+      const data=await res.json();
+      const m=String(data.datetime||'').match(/T(\d{2}):(\d{2})/);
+      if(!m) throw new Error('bad time format');
+      let h=parseInt(m[1],10), min=m[2];
+      const ampm=h>=12?'PM':'AM'; h=h%12; if(h===0) h=12;
+      return `${h}:${min} ${ampm}`;
     }
 
     /******************** Weather ********************/
@@ -191,7 +203,7 @@
     }
 
     /******************** Prayer times ********************/
-    // Country → default major city. Methods mostly set to 4 (Umm Al-Qura) as a common default.
+    // Country → default major city. Methods chosen per region (Umm Al-Qura etc.)
     const PRAYER_DEFAULTS = {
       // Gulf + KSA
       'saudi arabia': {city:'Riyadh', country:'Saudi Arabia', method:4},
@@ -200,9 +212,12 @@
       'riyadh':       {city:'Riyadh', country:'Saudi Arabia', method:4},
       'makkah':       {city:'Makkah', country:'Saudi Arabia', method:4},
       'madinah':      {city:'Madinah', country:'Saudi Arabia', method:4},
+      'jeddah':       {city:'Jeddah', country:'Saudi Arabia', method:4},
       'uae':          {city:'Dubai', country:'United Arab Emirates', method:4},
       'dubai':        {city:'Dubai', country:'United Arab Emirates', method:4},
       'abu dhabi':    {city:'Abu Dhabi', country:'United Arab Emirates', method:4},
+      'sharjah':      {city:'Sharjah', country:'United Arab Emirates', method:4},
+      'ajman':        {city:'Ajman', country:'United Arab Emirates', method:4},
       'qatar':        {city:'Doha', country:'Qatar', method:4},
       'doha':         {city:'Doha', country:'Qatar', method:4},
       'bahrain':      {city:'Manama', country:'Bahrain', method:4},
@@ -304,36 +319,27 @@
       for(const k of Object.keys(PRAYER_DEFAULTS)){
         if(t.includes(k)) return PRAYER_DEFAULTS[k];
       }
-      // If user says a city name not listed but includes a country in two words like "Istanbul Turkey"
-      // try last word as country key:
       const parts=t.split(/\s+/);
       if(parts.length>=2){
         const last=parts[parts.length-1];
         if(PRAYER_DEFAULTS[last]) return PRAYER_DEFAULTS[last];
       }
-      // default
       return PRAYER_DEFAULTS['riyadh'];
     }
-
     function to12h(hhmm){
-      // converts "HH:MM" → "h:MM AM/PM"
-      const m = (hhmm||'').match(/^(\d{1,2}):(\d{2})/);
+      const m=(hhmm||'').match(/^(\d{1,2}):(\d{2})/);
       if(!m) return hhmm;
-      let h = parseInt(m[1],10), min=m[2];
-      const ampm = h>=12?'PM':'AM';
-      h = h%12; if(h===0) h=12;
+      let h=parseInt(m[1],10), min=m[2];
+      const ampm=h>=12?'PM':'AM'; h=h%12; if(h===0) h=12;
       return `${h}:${min} ${ampm}`;
     }
-
     async function getPrayerTimes(placeText){
       const place=lookupPrayerPlace(placeText||'');
       const url=`https://api.aladhan.com/v1/timingsByCity?city=${encodeURIComponent(place.city)}&country=${encodeURIComponent(place.country)}&method=${place.method}`;
-      const res=await fetch(url);
-      if(!res.ok) throw new Error('prayer fetch failed');
+      const res=await fetch(url); if(!res.ok) throw new Error('prayer fetch failed');
       const data=await res.json();
       const t=data?.data?.timings||{};
-      const nice=`Prayer times in ${place.city}: Fajr ${to12h(t.Fajr)}, Dhuhr ${to12h(t.Dhuhr)}, Asr ${to12h(t.Asr)}, Maghrib ${to12h(t.Maghrib)}, Isha ${to12h(t.Isha)}`;
-      return nice;
+      return `Prayer times in ${place.city}: Fajr ${to12h(t.Fajr)}, Dhuhr ${to12h(t.Dhuhr)}, Asr ${to12h(t.Asr)}, Maghrib ${to12h(t.Maghrib)}, Isha ${to12h(t.Isha)}`;
     }
     function normalizePrayerName(name){
       const n=(name||'').toLowerCase().trim();
@@ -350,12 +356,10 @@
       if(!apiName) throw new Error('unknown prayer');
       const place=lookupPrayerPlace(placeText||'');
       const url=`https://api.aladhan.com/v1/timingsByCity?city=${encodeURIComponent(place.city)}&country=${encodeURIComponent(place.country)}&method=${place.method}`;
-      const res=await fetch(url);
-      if(!res.ok) throw new Error('prayer fetch failed');
+      const res=await fetch(url); if(!res.ok) throw new Error('prayer fetch failed');
       const data=await res.json();
       const t=data?.data?.timings||{};
-      const time=t[apiName];
-      if(!time) throw new Error('no timing');
+      const time=t[apiName]; if(!time) throw new Error('no timing');
       return `${apiName} time in ${place.city} is ${to12h(time)}`;
     }
 
@@ -377,6 +381,7 @@
         return {ok:true,intent:'time-local'};
       }
 
+      // Time in city
       const tc=t.match(/\b(what'?s|what is)?\s*(the\s+)?time\s+in\s+([a-z\s]+)$/) || t.match(/\b(time|current time)\s+in\s+([a-z\s]+)$/);
       if(tc){ const key=findCityKey(tc[3]||tc[2]||''); if(key) return {ok:true,intent:'time-city',city:key}; }
 
@@ -423,21 +428,15 @@
     // Turn phrases like "calculator dot ink" / "calculator . ink" / "calculator ink" → "calculator.ink"
     function toDomainCandidate(str){
       let s=(str||'').trim().toLowerCase();
-      // keep only first chunk (till pause/filler)
       s=s.replace(/^(the\s+)?website\s+/,'');
-      // normalize " dot "
       s=s.replace(/\s+dot\s+/g,'.');
-      // remove spaces around dots
       s=s.replace(/\s*\.\s*/g,'.');
-      // remove spaces inside domain-like chunks
       s=s.replace(/\s+/g,'');
-      // If still no dot, try to infer TLD
       if(!s.includes('.')){
         const tlds=['com','net','org','io','co','ai','app','dev','ink','pk','sa','ae','qa','bh','om','eg','tr','id','my','bd','kw','jo','dz','ma','tn','ly','sd','sy','ye','iq','ir','ps','af','az','kz','kg','uz','tm','tj','bn','mv','ng','sn','ml','mr','ne','so','ba','al','xk'];
         const m=s.match(new RegExp(`^(.*?)(`+tlds.join('|')+`)\\b`));
         if(m){ s = m[1].replace(/\.$/,'') + '.' + m[2]; }
       }
-      // simple sanity
       if(/^[a-z0-9.-]+\.[a-z]{2,}$/.test(s)) return s;
       return '';
     }
@@ -460,16 +459,24 @@
           const t=new Date().toLocaleTimeString([], {hour:'numeric',minute:'2-digit',hour12:true}); 
           speak('The time is '+t); logMsg('The time is '+t); 
         } break;
+
         case 'time-city': { 
-          const t=cityTime(cmd.city); 
-          if(t){ const name=cmd.city.replace(/\b\w/g,m=>m.toUpperCase()); speak(`Time in ${name} is ${t}`); logMsg(`Time in ${name}: ${t}`);} 
-          else { speak('Sorry, that city is not supported yet.'); logMsg('Unknown city for time.'); } 
+          const name=cmd.city.replace(/\b\w/g,m=>m.toUpperCase());
+          try{
+            const t=await getCityTimeNetwork(cmd.city);
+            speak(`Time in ${name} is ${t}`); logMsg(`Time in ${name}: ${t}`);
+          }catch(e){
+            const t=cityTime(cmd.city);
+            if(t){ speak(`Time in ${name} is ${t}`); logMsg(`Time in ${name}: ${t}`); }
+            else { speak('Sorry, that city is not supported yet.'); logMsg('Unknown city for time.'); }
+          }
         } break;
 
         case 'weather': 
           try{ const w=await getWeather(cmd.city); speak(w); logMsg(w);} 
           catch(e){ speak('Sorry, weather is unavailable.'); logMsg('Weather error: '+e.message);} 
           break;
+
         case 'weather-unknown': 
           speak('I did not catch that city. Try Riyadh, Dubai, Karachi, Doha, London, Paris, New York.'); 
           logMsg('Unknown city'); 
@@ -478,9 +485,11 @@
         case 'set-timer': case 'set-timer-abs': 
           startTimer(cmd.ms); 
           break;
+
         case 'cancel-timer': 
           cancelTimer(); speak('Timer cancelled.'); logMsg('Timer cancelled'); 
           break;
+
         case 'time-left': { 
           const left=timeLeft(); 
           if(left==null){ speak('No active timer.'); logMsg('No active timer'); } 
@@ -492,6 +501,7 @@
           if(ans){ speak(ans); logMsg(ans);} 
           else { openSearch(cmd.query); } 
         } break;
+
         case 'search': 
           openSearch(cmd.query); 
           break;
@@ -598,7 +608,7 @@
         for(let i=e.resultIndex; i<e.results.length; i++){
           const res=e.results[i];
           const txt=res[0].transcript.trim();
-        if(res.isFinal){
+          if(res.isFinal){
             showTranscript('');
             logMsg(txt,'you');
             handleParsed(parseCommand(txt));
@@ -669,7 +679,7 @@
     });
 
     /******************** Glue ********************/
-    logMsg('Click Start Listening, then say “Hey PC”. Try: “what’s the time”, “open calculator.ink”, “when is maghrib in Riyadh”.', 'assistant');
+    logMsg('Click Start Listening, then say “Hey PC”. Try: “what’s the time”, “open calculator.ink”, “when is maghrib in Karachi”.', 'assistant');
   </script>
 </body>
 </html>
