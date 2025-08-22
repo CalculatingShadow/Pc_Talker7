@@ -371,7 +371,8 @@
 
       if(isWake(t)) return {ok:true,intent:'wake'};
       if(/\b(pc|computer)\s+hibernate\b/.test(t)) return {ok:true,intent:'sleep'};
-      if(/\b(pc|computer)\s+stop\s+listening\b/.test(t)) return {ok:true,intent:'mic-off'};
+      // extra stop aliases: close/exit/quit/stop
+      if(/\b(pc|computer)\s+(stop\s+listening|close|exit|quit|stop)\b/.test(t)) return {ok:true,intent:'mic-off'};
       if(/\b(cancel|stop|clear)\s+(all\s+)?timers?\b/.test(t)) return {ok:true,intent:'cancel-timer'};
       if(!awake) return {ok:false};
 
@@ -406,7 +407,7 @@
       if(rel){ const ms=parseDuration(rel[2]||rel[1]||''); if(ms>0) return {ok:true,intent:'set-timer',ms}; else return {ok:true,intent:'bad-duration'}; }
       if(/\b(how\s+much\s+time\s+left|time\s+left|remaining\s+time)\b/.test(t)) return {ok:true,intent:'time-left'};
 
-      // OPEN WEBSITE — robust to "dot" or spaces
+      // OPEN WEBSITE
       const openPhrase = rawLower.match(/\b(?:open|go to|visit)\s+(.+)/);
       if(openPhrase){
         const candidate = toDomainCandidate(openPhrase[1]);
@@ -434,7 +435,7 @@
       return {ok:true,intent:'unknown',text:t};
     }
 
-    // Turn phrases like "calculator dot ink" / "calculator . ink" / "calculator ink" → "calculator.ink"
+    // Turn phrases like "calculator dot ink" → "calculator.ink"
     function toDomainCandidate(str){
       let s=(str||'').trim().toLowerCase();
       s=s.replace(/^(the\s+)?website\s+/,'');
@@ -570,13 +571,16 @@
       }
     }
 
-    /******************** Speech Recognition (auto-restart + keep-alive) ********************/
+    /******************** Speech Recognition — UNLIMITED LISTEN ********************/
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
     let recognition = null;
     let listening = false;
-    let keepAliveTimer = null;
+    let keepAliveTimer = null;     // silence-based refresher
+    let heartbeatTimer = null;     // periodic refresher (Chrome auto-stops)
     let screenWakeLock = null;
     let lastHeardAt = 0;
+    let micStream = null;          // keep mic “warm”
+    let restartCount = 0;
 
     const $micBtn = document.getElementById('micBtn');
 
@@ -584,34 +588,55 @@
       try{
         if('wakeLock' in navigator){
           screenWakeLock = await navigator.wakeLock.request('screen');
-          screenWakeLock.addEventListener('release', () => {
-            logMsg('Screen wake lock released.');
-          });
+          screenWakeLock.addEventListener('release', () => logMsg('Screen wake lock released.'));
           logMsg('Screen wake lock acquired.');
         }
-      }catch(e){
-        logMsg('Wake lock not available: '+e.message);
-      }
+      }catch(e){ logMsg('Wake lock not available: '+e.message); }
     }
     async function releaseWakeLock(){
       try{ if(screenWakeLock){ await screenWakeLock.release(); screenWakeLock=null; } }catch{}
     }
+
+    async function ensureMicStream(){
+      if(micStream && micStream.active) return micStream;
+      try{
+        micStream = await navigator.mediaDevices.getUserMedia({audio:true});
+        // keep stream alive quietly
+        const ctx = new (window.AudioContext||window.webkitAudioContext)();
+        const src = ctx.createMediaStreamSource(micStream);
+        const gain = ctx.createGain(); gain.gain.value = 0.00001; // effectively silent
+        src.connect(gain).connect(ctx.destination);
+        try{ await ctx.resume(); }catch{}
+        logMsg('Microphone stream acquired.');
+      }catch(e){
+        logMsg('Could not get microphone: '+e.message);
+      }
+      return micStream;
+    }
+    function stopMicStream(){
+      try{
+        if(micStream){
+          micStream.getTracks().forEach(t=>t.stop());
+          micStream=null;
+        }
+      }catch{}
+    }
+
     document.addEventListener('visibilitychange', async ()=>{
       if(document.visibilityState==='visible' && listening){ await holdWakeLock(); }
     });
 
-    function ensureRecognition(){
-      if(!SR){ logMsg('Your browser does not support Speech Recognition.', 'assistant'); return null; }
-      if(recognition) return recognition;
-      recognition = new SR();
-      recognition.continuous = true;
-      recognition.interimResults = true;
-      recognition.maxAlternatives = 1;
-      recognition.lang = 'en-US';
+    function newRecognition(){
+      if(!SR) return null;
+      const r = new SR();
+      r.continuous = true;
+      r.interimResults = true;
+      r.maxAlternatives = 1;
+      r.lang = 'en-US';
 
-      recognition.onstart = ()=>{ logMsg('Listening…'); lastHeardAt = Date.now(); };
-      recognition.onsoundstart = ()=>{ lastHeardAt = Date.now(); };
-      recognition.onresult = (e)=>{
+      r.onstart = ()=>{ logMsg('Listening…'); lastHeardAt = Date.now(); };
+      r.onsoundstart = ()=>{ lastHeardAt = Date.now(); };
+      r.onresult = (e)=>{
         lastHeardAt = Date.now();
         let interim='';
         for(let i=e.resultIndex; i<e.results.length; i++){
@@ -627,34 +652,41 @@
         }
         if(interim) showTranscript(interim.trim());
       };
-      recognition.onnomatch = ()=>{ if(listening) restartRecognitionSoon(); };
-      recognition.onerror = (ev)=>{
+      r.onnomatch = ()=>{ if(listening) safeRestart('no-match'); };
+      r.onerror = (ev)=>{
         const t=ev && ev.error || 'error';
         logMsg('Speech error: '+t);
-        if(listening && ['no-speech','audio-capture','network','aborted','not-allowed','service-not-allowed'].includes(t)){
-          restartRecognitionSoon();
-        }
+        if(listening) safeRestart('onerror-'+t);
       };
-      recognition.onend = ()=>{
-        if(listening){ restartRecognitionSoon(); }
-        else { logMsg('Mic idle.'); }
+      r.onend = ()=>{
+        if(listening) safeRestart('onend');
+        else logMsg('Mic idle.');
       };
-      return recognition;
+      return r;
     }
 
-    function restartRecognitionSoon(){
+    function safeRestart(reason){
       try{ recognition && recognition.abort && recognition.abort(); }catch{}
-      setTimeout(()=>{ if(listening){ try{ recognition && recognition.start(); }catch(e){} } }, 200);
+      try{ recognition && recognition.stop && recognition.stop(); }catch{}
+      // Re-create the object every few restarts to avoid stale state
+      restartCount++;
+      if(!recognition || restartCount % 5 === 0){
+        recognition = newRecognition();
+      }
+      setTimeout(()=>{
+        try{ recognition && recognition.start && recognition.start(); }catch{}
+      }, 150); // short delay helps in Chrome
+      logMsg('Restarting mic ('+reason+')…');
+      lastHeardAt = Date.now();
     }
 
     function startKeepAlive(){
       stopKeepAlive();
       keepAliveTimer = setInterval(()=>{
         const silentFor = Date.now() - lastHeardAt;
+        // If no events for a while, kick it
         if(listening && recognition && silentFor > 50000){
-          logMsg('Refreshing mic session to keep it alive…');
-          restartRecognitionSoon();
-          lastHeardAt = Date.now();
+          safeRestart('keepalive-silence');
         }
       }, 15000);
     }
@@ -662,24 +694,43 @@
       if(keepAliveTimer){ clearInterval(keepAliveTimer); keepAliveTimer=null; }
     }
 
+    function startHeartbeat(){
+      stopHeartbeat();
+      heartbeatTimer = setInterval(()=>{
+        if(!listening) return;
+        const quiet = Date.now() - lastHeardAt > 2000; // don't interrupt active speech
+        if(quiet){ safeRestart('heartbeat'); }
+      }, 55000); // Chrome often stops ~60s — restart just before
+    }
+    function stopHeartbeat(){
+      if(heartbeatTimer){ clearInterval(heartbeatTimer); heartbeatTimer=null; }
+    }
+
     async function startListening(){
       if(listening) return;
-      const r = ensureRecognition();
-      if(!r) return;
+      if(!SR){ logMsg('Your browser does not support Speech Recognition.'); return; }
+      await ensureMicStream();         // keep mic warm
+      recognition = newRecognition();  // fresh object
       listening = true;
+      restartCount = 0;
       $micBtn.classList.add('active');
       $micBtn.textContent='Stop Listening';
       await holdWakeLock();
       startKeepAlive();
-      try{ r.start(); }catch(e){}
+      startHeartbeat();
+      try{ recognition && recognition.start && recognition.start(); }catch(e){}
     }
     async function stopListening(){
       listening = false;
       $micBtn.classList.remove('active');
       $micBtn.textContent='Start Listening';
       stopKeepAlive();
+      stopHeartbeat();
       await releaseWakeLock();
       try{ recognition && recognition.stop && recognition.stop(); }catch{}
+      try{ recognition && recognition.abort && recognition.abort(); }catch{}
+      recognition=null;
+      stopMicStream();
       showTranscript('');
       logMsg('Listening stopped.');
     }
